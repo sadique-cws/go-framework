@@ -381,6 +381,105 @@ func TestDispatchSyncInATransactionReadsItsModelsThroughIt(t *testing.T) {
 	})
 }
 
+func TestAModelFieldKeepsItsOwnConnectionWhenDispatchedSyncFromAnother(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, cfg *config.Config, conn *db.DB) {
+		reportingURL := "sqlite://" + filepath.Join(t.TempDir(), "reporting.sqlite")
+		reporting, err := db.Open(db.Config{URL: reportingURL}, databaseDrivers...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = reporting.Close() })
+		if err := reporting.Schema().Create(t.Context(), "apptest_job_regions", func(table *db.Blueprint) {
+			table.ID()
+			table.String("name")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cfg.Database.Connections = map[string]config.Connection{"reporting": {URL: reportingURL}}
+		client := modelsClient(t, cfg, conn, summarizeJob{})
+
+		ada := create(t, conn, jobUser{Name: "Ada"})
+		reportingCtx := db.Connection(client.Context(), "reporting")
+
+		// A default-connection model field must still read from the default database
+		// when ctx is bound to another connection.
+		defaultKey := noteKey(t) + "/default"
+		if err := queue.DispatchSync(reportingCtx, greetJob{Key: defaultKey, User: ada}); err != nil {
+			t.Fatalf("DispatchSync on reporting context returned %v", err)
+		}
+		if got := noted(defaultKey); !slices.Equal(got, []string{"Ada, 0 posts loaded, editor none, []"}) {
+			t.Errorf("noted %q, want default model restored from default connection", got)
+		}
+
+		// A named-connection model field must read through an active transaction on that connection.
+		txKey := noteKey(t) + "/tx"
+		err = db.Transaction(reportingCtx, func(ctx context.Context) error {
+			region := jobRegion{Name: "South"}
+			if err := model.Create(ctx, &region); err != nil {
+				return err
+			}
+
+			return queue.DispatchSync(ctx, summarizeJob{Key: txKey, Region: region})
+		})
+		if err != nil {
+			t.Fatalf("DispatchSync inside reporting transaction returned %v", err)
+		}
+		if got := noted(txKey); !slices.Equal(got, []string{"summarized South"}) {
+			t.Errorf("noted %q, want region restored through active transaction", got)
+		}
+	})
+}
+
+func TestStandaloneQueueRestoresModelsWithoutContextDatabase(t *testing.T) {
+	conn, err := db.Open(db.Config{URL: "sqlite://" + filepath.Join(t.TempDir(), "standalone.sqlite")}, databaseDrivers...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	createJobModelTables(t, conn)
+	ada := create(t, conn, jobUser{Name: "Ada"})
+
+	q, err := queue.New(queue.Config{
+		Default:     "sync",
+		Connections: map[string]queue.Connection{"sync": {Driver: queue.SyncDriver}},
+		Jobs:        []any{greetJob{}},
+		Databases:   map[string]*db.DB{"": conn},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	key := noteKey(t)
+	if err := q.DispatchSync(t.Context(), greetJob{Key: key, User: ada}); err != nil {
+		t.Fatalf("DispatchSync returned %v", err)
+	}
+	if got := noted(key); !slices.Equal(got, []string{"Ada, 0 posts loaded, editor none, []"}) {
+		t.Errorf("noted %q, want model restored from Config.Databases", got)
+	}
+
+	if _, err := queue.New(queue.Config{
+		Default:     "sync",
+		Connections: map[string]queue.Connection{"sync": {Driver: queue.SyncDriver}},
+		Jobs:        []any{unknownConnection{}},
+		Databases:   map[string]*db.DB{"archive": nil},
+	}); err == nil {
+		t.Errorf("queue.New with nil named database = nil, want error")
+	}
+
+	nilDefaultQ, err := queue.New(queue.Config{
+		Default:     "sync",
+		Connections: map[string]queue.Connection{"sync": {Driver: queue.SyncDriver}},
+		Jobs:        []any{greetJob{}},
+		Databases:   map[string]*db.DB{"": nil},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nilDefaultQ.DispatchSync(t.Context(), greetJob{Key: key + "/nil", User: ada}); err == nil || !strings.Contains(err.Error(), "Config.Databases has none") {
+		t.Errorf("DispatchSync with nil default DB = %v, want missing default DB error", err)
+	}
+}
+
 func TestTheFakeReadsModelsBackWithoutTheirRelationships(t *testing.T) {
 	options := laravel.Options{Config: laraveltest.Config(), Jobs: modelJobs}
 	client := laraveltest.New(t, options)

@@ -162,7 +162,8 @@ func storedKey(shape modelShape, t reflect.Type, key []int) reflect.Type {
 // isn't one of databases.
 func (m *jobModels) check(job string, databases map[string]*db.DB) error {
 	for _, f := range m.fields {
-		if _, ok := databases[f.connection]; ok {
+		conn, ok := databases[f.connection]
+		if ok && (conn != nil || f.connection == "") {
 			continue
 		}
 		if f.connection == "" {
@@ -292,10 +293,14 @@ func (m *jobModels) restore(ctx context.Context, name string, databases map[stri
 			continue
 		}
 		conn := databases[g.connection]
-		if g.connection == "" {
-			conn = db.From(ctx)
+		if conn == nil {
+			if g.connection == "" {
+				return fmt.Errorf("queue: the job %s has model fields, which read from the default database, but Config.Databases has none", name)
+			}
+
+			return fmt.Errorf("queue: the job %s reads its model fields from the database connection %q, which isn't in config.Database.Connections", name, g.connection)
 		}
-		rows, err := model.FindAll(conn.Writer().Context(ctx), g.model, keys[g])
+		rows, err := model.FindAll(conn.Within(ctx).Writer().Context(ctx), g.model, keys[g])
 		if err != nil {
 			return err
 		}
